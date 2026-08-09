@@ -58,6 +58,34 @@ body {
 
 #chatinput::placeholder { color: rgba(244, 239, 230, 0.4); }
 
+#controls {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+#controls button {
+    padding: 7px 14px;
+    border: 1px solid var(--edge);
+    border-radius: 8px;
+    background: var(--panel);
+    color: var(--ink);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+}
+
+#controls button:hover { border-color: rgba(232, 176, 96, 0.6); }
+
+#controls button[disabled] { opacity: 0.5; cursor: default; }
+
+/* Amber = live, matching #whoami. The mute button uses it too, since "muted" is also
+   an active state the user needs to notice at a glance. */
+#controls button.on {
+    border-color: rgba(232, 176, 96, 0.75);
+    color: rgba(232, 176, 96, 0.95);
+}
+
 #hint {
     margin: 8px 2px 0;
     font-size: 12px;

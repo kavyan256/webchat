@@ -25,11 +25,14 @@ the page).
 
 - One `Hub` goroutine owns all shared state (`clients`, `players`); every mutation
   arrives over a channel, so there are **no mutexes** — keep it that way when adding state.
-- Client → server: `{"type":"move","x":…,"y":…,"facing":…}` and
-  `{"type":"say","text":…}`.
+- Client → server: `{"type":"move","x":…,"y":…,"facing":…}`, `{"type":"say","text":…}` and
+  `{"type":"voice","kind":"offer"|"answer"|"ice","to":…,"payload":…}`.
 - Server → client: `{"type":"welcome","id":…,"name":…}` once on connect, then
-  `{"type":"state","players":[…]}` at 20 Hz (50 ms ticker), plus
-  `{"type":"say","from":…,"name":…,"text":…}` to players within earshot.
+  `{"type":"state","players":[…],"voice":[ids…]}` at 20 Hz (50 ms ticker), plus
+  `{"type":"say","from":…,"name":…,"text":…}` and
+  `{"type":"voice","kind":…,"from":…,"name":…,"payload":…}` to players within earshot.
+- `state` is marshalled **per client**, not once for the room, because the `voice` peer list
+  differs for every player.
 - **Position is a security boundary, not decoration.** `hearRadius` decides who receives
   your chat, so `clampMove` re-derives every claimed position server-side: room bounds,
   plus a speed check against `lastMove`. A client that could teleport could eavesdrop on
@@ -37,9 +40,24 @@ the page).
 - **Recipient filtering happens on the server** (`deliverSay`), never in the browser —
   broadcasting everything and hiding it client-side would put every private conversation
   on the wire for anyone reading their own socket.
+- **Voice is a WebRTC mesh; the server relays signalling and never sees audio.** `relayVoice`
+  forwards SDP/ICE as opaque `json.RawMessage` to one named target — but only after checking
+  the two players are in range. That check is the same security boundary as `deliverSay` at a
+  different door: if any client could offer a peer connection to any other, it could
+  negotiate direct audio with someone out of earshot and listen in. The `voice` list in each
+  `state` message is likewise the server's decision, never the client's. Only the three
+  WebRTC kinds are relayed, so the hub can't be used as a general message bus between users.
+- Voice connects at `hearRadius` but is only torn down past `voiceDropRadius` (hysteresis).
+  Without the gap, standing on the boundary renegotiates constantly and each renegotiation is
+  an audible dropout. Keep the client's volume falloff ending at exactly `hearRadius`, or
+  voices cut off mid-word instead of fading.
+- `maxMessageSize` is 16 KB because SDP offers are multi-KB — it is *not* the chat limit,
+  which is `maxSayRunes`.
 - `say` is rate limited by a per-`Client` token bucket, checked in `readPump` rather than
   the hub: those fields belong to one goroutine, so there's no race, and a flooding client
-  never reaches the shared channel.
+  never reaches the shared channel. Voice signalling has its **own** bucket (`allowVoice`,
+  25/s bursting to 60) — one honest handshake emits a dozen ICE candidates, so reusing the
+  human-paced `say` bucket would throttle legitimate calls into failure.
 - A client whose `send` buffer is full is dropped rather than allowed to block the hub
   (`sendTo` → `drop`). Deleting from a map while ranging over it is safe in Go, so callers
   may range over `h.clients` and drop as they go.
@@ -70,6 +88,17 @@ the page).
   bubble proves the whole round trip works.
 - The dashed ring is `HEAR_RADIUS` drawn as a hint. The server is authoritative; keep the
   constant in sync with `hearRadius` in `main.go`.
+- `voice.js` (loaded **before** `main.js`, which calls `VOICE.init()` at load time) owns all
+  WebRTC. It connects to exactly the ids in the server's `voice` list and never picks peers
+  itself — positions are used only for volume and panning, which are cosmetic.
+- Enabling voice must stay inside a click handler: `getUserMedia` and `AudioContext` both
+  need a user gesture, and a context built outside one starts suspended and silently plays
+  nothing. `disable()` calls `track.stop()` so leaving voice really releases the mic.
+- Each peer's stream is also attached to a **muted** `<audio>` element. That's not redundant:
+  some browsers won't pull data from a WebRTC stream connected only to a Web Audio graph.
+- Ramp gain/pan with `setTargetAtTime`, never `.value =` — this runs 20×/s and steps click.
+- Simultaneous offers are resolved by the polite-peer rule (`myId > id`); without it both
+  sides roll back forever and no call connects.
 
 ## Running it
 
@@ -81,6 +110,19 @@ sudo docker compose logs -f server
 # client — needs CLOUDFLARE_API_TOKEN in this environment (no interactive login here)
 npx wrangler deploy
 ```
+
+Tests (`server/`):
+
+```bash
+go test ./...                            # fast unit tests, incl. the voice proximity guard
+
+# end-to-end over real WebSockets; needs a server on :8099 in another shell
+PORT=8099 go run .
+go test -tags e2e -run EndToEnd -v .
+```
+
+Voice needs a **secure context**: the HTTPS site and `localhost` work, but a dev page opened
+over plain `http://` on a LAN IP has no `navigator.mediaDevices` and voice fails at the button.
 
 Health checks:
 

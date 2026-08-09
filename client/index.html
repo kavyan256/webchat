@@ -19,14 +19,20 @@
                 <input id="chatinput" type="text" maxlength="240"
                        placeholder="Press Enter to talk…" autocomplete="off">
             </form>
+            <div id="controls">
+                <button id="voicebtn" type="button">join voice</button>
+                <button id="mutebtn" type="button" hidden>mute</button>
+            </div>
             <p id="hint">
                 <span id="whoami">connecting…</span>
-                · Arrow keys or A/D to walk · Enter to talk · Esc to stop typing
+                · Arrow keys or A/D to walk · Enter to talk · M to mute · Esc to stop typing
             </p>
         </div>
     </div>
 
     <script src="config.js"></script>
+    <!-- voice.js defines VOICE, which main.js uses at load time — order matters. -->
+    <script src="voice.js"></script>
     <script src="main.js"></script>
 </body>
 </html>

@@ -5,6 +5,7 @@ docs_dir: docs
 nav:
   - Overview: index.md
   - Proximity chat: proximity-chat.md
+  - Proximity voice: voice-chat.md
 
 plugins:
   - techdocs-core

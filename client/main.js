@@ -219,11 +219,19 @@ function connect() {
             myId = msg.id;
             myName = msg.name;
             whoami.textContent = `you are ${myName}`;
+            // Voice needs our id to settle offer collisions (see createPeer).
+            VOICE.setMyId(myId);
         } else if (msg.type === 'state') {
             remotePlayers.clear();
             for (const p of msg.players) {
                 if (p.id !== myId) remotePlayers.set(p.id, p);
             }
+            // msg.voice is the server's authoritative list of who we may talk to; we
+            // pass our own position separately because we trust our local copy more
+            // than the echo (it's a frame fresher, and volume should track what we see).
+            VOICE.syncPeers(msg.voice || [], remotePlayers, { x, y });
+        } else if (msg.type === 'voice') {
+            VOICE.handleSignal(msg);
         } else if (msg.type === 'say') {
             bubbles.set(msg.from, { text: msg.text, until: performance.now() + BUBBLE_MS });
             logLine(msg.name, msg.text);
@@ -233,6 +241,9 @@ function connect() {
     // Reconnect if the connection drops.
     socket.addEventListener('close', () => {
         remotePlayers.clear();
+        // Tear down peer connections too: signalling goes through this socket, so they
+        // can't be repaired, and we come back with a new id and a fresh neighbour list.
+        VOICE.reset();
         whoami.textContent = 'reconnecting…';
         setTimeout(connect, 2000);
     });
@@ -278,6 +289,61 @@ chatForm.addEventListener('submit', (e) => {
     }
 });
 
+// ---- voice controls --------------------------------------------------------
+
+const voiceBtn = document.getElementById('voicebtn');
+const muteBtn = document.getElementById('mutebtn');
+
+VOICE.init({
+    send: (msg) => {
+        if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(msg));
+    },
+    onStatus: renderVoiceStatus,
+});
+
+function renderVoiceStatus() {
+    const s = VOICE.status();
+    voiceBtn.textContent = s.enabled ? 'leave voice' : 'join voice';
+    voiceBtn.classList.toggle('on', s.enabled);
+    muteBtn.hidden = !s.enabled;
+    muteBtn.textContent = s.muted ? 'unmute' : 'mute';
+    muteBtn.classList.toggle('on', s.muted);
+    // Peer count is the useful debugging signal: "joined but 0 nearby" and "2 nearby but
+    // silent" are completely different problems.
+    voiceBtn.title = s.enabled ? `${s.connected}/${s.peerCount} peers connected` : '';
+}
+
+voiceBtn.addEventListener('click', async () => {
+    if (VOICE.status().enabled) {
+        VOICE.disable();
+        return;
+    }
+    voiceBtn.disabled = true;
+    try {
+        // Must happen inside the click: getUserMedia and AudioContext both require a
+        // user gesture, and an AudioContext built outside one starts suspended (silent).
+        await VOICE.enable();
+    } catch (err) {
+        // Denied permission, or no microphone. Say so where the user is already looking.
+        logLine('voice', err && err.name === 'NotAllowedError'
+            ? 'microphone permission denied'
+            : 'could not start microphone');
+    } finally {
+        voiceBtn.disabled = false;
+        renderVoiceStatus();
+    }
+});
+
+muteBtn.addEventListener('click', () => VOICE.setMuted(!VOICE.status().muted));
+
+// Buttons keep focus after a click, so a later space or arrow key would re-trigger them
+// instead of moving the player. Hand focus back to the game.
+for (const b of [voiceBtn, muteBtn]) {
+    b.addEventListener('click', () => b.blur());
+}
+
+renderVoiceStatus();
+
 const keys = {}; //to store the state of keys
 
 //event listeners to capture key presses
@@ -289,6 +355,12 @@ window.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' || e.key.toLowerCase() === 't') {
         e.preventDefault(); // keep the 't' out of the freshly focused input
         chatInput.focus();
+        return;
+    }
+    // Mute toggle. Inside the typing gate like every other game key, so pressing 'm'
+    // while writing a message types an 'm' instead of muting you mid-sentence.
+    if (e.key.toLowerCase() === 'm' && VOICE.status().enabled) {
+        VOICE.setMuted(!VOICE.status().muted);
         return;
     }
     keys[e.key.toLowerCase()] = true;
