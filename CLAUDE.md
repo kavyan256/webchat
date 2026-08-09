@@ -94,9 +94,13 @@ the page).
 - Enabling voice must stay inside a click handler: `getUserMedia` and `AudioContext` both
   need a user gesture, and a context built outside one starts suspended and silently plays
   nothing. `disable()` calls `track.stop()` so leaving voice really releases the mic.
-- Each peer's stream is also attached to a **muted** `<audio>` element. That's not redundant:
-  some browsers won't pull data from a WebRTC stream connected only to a Web Audio graph.
-- Ramp gain/pan with `setTargetAtTime`, never `.value =` — this runs 20×/s and steps click.
+- **The `<audio>` element is the audible path, not the Web Audio graph.** Mobile browsers
+  (iOS especially) won't route a `MediaStreamAudioSourceNode` built from a *remote* stream to
+  the speakers, so playing through the graph is silent on phones while the meters still read
+  energy. Distance falloff is therefore `audio.volume`, and the graph is analysis only —
+  never connect the analyser to `ctx.destination` or every peer plays twice on desktop.
+- `.volume` has no ramp API, so it's smoothed by hand and clamped to `0..1` (drift outside
+  that range throws). Stereo panning was dropped with the gain node: an element has no pan.
 - Simultaneous offers are resolved by the polite-peer rule (`myId > id`); without it both
   sides roll back forever and no call connects.
 

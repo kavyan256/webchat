@@ -20,7 +20,7 @@ const VOICE = (() => {
     const FULL_VOLUME_RADIUS = 90; // no falloff at conversational range
 
     // One entry per remote player we're connected (or connecting) to.
-    // id -> { pc, audio, stream, gain, panner, polite }
+    // id -> { pc, audio, stream, analyser, levelBuf, polite }
     const peers = new Map();
 
     let localStream = null; // our microphone, once granted
@@ -53,47 +53,44 @@ const VOICE = (() => {
         return 1 - (d - FULL_VOLUME_RADIUS) / (HEAR_RADIUS - FULL_VOLUME_RADIUS);
     }
 
-    // Build the graph for one peer: stream -> gain (distance) -> pan (direction) -> out.
+    // Set up playback and metering for one peer.
     //
-    // The <audio> element is a workaround, not decoration: several browsers won't
-    // actually pull audio from a WebRTC stream that is only connected to a Web Audio
-    // graph. Attaching the stream to a muted element keeps it flowing; the audible copy
-    // is the one going through the graph.
+    // The <audio> element plays the sound and carries the distance falloff in .volume;
+    // the Web Audio graph alongside it is analysis only, feeding the level meters. See
+    // the comment on audio.volume below for why it is this way round.
     function buildAudioGraph(entry, stream) {
         const ctx = ensureAudioCtx();
 
         const audio = new Audio();
         audio.srcObject = stream;
-        audio.muted = true;
         audio.autoplay = true;
         audio.playsInline = true;
         // It must actually be *in the document*. A detached element isn't treated as
-        // playing media, so the browser never pulls from the stream and the graph above
-        // receives silence — which is exactly the failure this element exists to prevent.
+        // playing media, so the browser never pulls from the stream and the graph below
+        // receives silence.
         audio.style.display = 'none';
         document.body.appendChild(audio);
         audio.play().catch(() => {}); // rejects if the tab isn't allowed to autoplay yet
 
+        // The <audio> element is the audible path, and its .volume carries the distance
+        // falloff. It would be neater to play through the Web Audio graph and use a gain
+        // node — but mobile browsers (iOS in particular) will not route a
+        // MediaStreamAudioSourceNode built from a *remote* WebRTC stream to the speakers.
+        // The graph runs, meters read real energy, and nothing is audible. So the element
+        // plays, and the graph below is kept for analysis only.
+        audio.volume = 0; // silent until the first position update sets it
+
         const src = ctx.createMediaStreamSource(stream);
-        const gain = ctx.createGain();
-        gain.gain.value = 0; // silent until the first position update sets it
 
-        const panner = ctx.createStereoPanner();
-
-        // Tapped off *before* the gain node, so the meter reports what the peer is
-        // actually sending rather than how loud they are after distance falloff. That
-        // separation is the point: "they're talking but you're too far away" and
-        // "no audio is arriving at all" are different problems.
+        // Analysis only — deliberately NOT connected to ctx.destination. Connecting it
+        // would play every peer a second time, at full volume with no falloff, on the
+        // desktop browsers where the graph does work.
         const analyser = ctx.createAnalyser();
         analyser.fftSize = 512;
         src.connect(analyser);
 
-        src.connect(gain).connect(panner).connect(ctx.destination);
-
         entry.audio = audio;
         entry.stream = stream;
-        entry.gain = gain;
-        entry.panner = panner;
         entry.analyser = analyser;
         entry.levelBuf = new Float32Array(analyser.fftSize);
     }
@@ -270,26 +267,21 @@ const VOICE = (() => {
         }
 
         for (const [id, entry] of peers) {
-            if (!entry.gain) continue; // audio hasn't arrived yet
+            if (!entry.audio) continue; // audio hasn't arrived yet
             const p = positions.get(id);
             if (!p) continue;
 
-            const dx = p.x - self.x;
-            const dy = p.y - self.y;
-            const d = Math.hypot(dx, dy);
+            const d = Math.hypot(p.x - self.x, p.y - self.y);
 
-            // Ramp instead of assigning .value: a step change in gain is an audible
-            // click, and this runs 20 times a second.
-            //
-            // Note this is *incoming* audio, so `muted` deliberately doesn't appear
-            // here — muting silences our microphone (setMuted disables the outgoing
-            // track), it does not deafen us to everyone else.
-            entry.gain.gain.setTargetAtTime(volumeForDistance(d), audioCtx.currentTime, 0.05);
-
-            // Pan toward the side they're standing on. Kept well short of hard left/right
-            // because full panning is disorienting on headphones.
-            const pan = Math.max(-0.8, Math.min(0.8, dx / HEAR_RADIUS));
-            entry.panner.pan.setTargetAtTime(pan, audioCtx.currentTime, 0.05);
+            // Distance falloff, applied to the element because that is what is audible.
+            // HTMLMediaElement.volume has no scheduled-ramp API, so smooth it by hand:
+            // this runs 20x a second and jumping straight to the target steps audibly.
+            // Stereo panning is gone with the gain node — it was cosmetic, and paying for
+            // it with silence on mobile is a bad trade.
+            const target = volumeForDistance(d);
+            const next = entry.audio.volume + (target - entry.audio.volume) * 0.35;
+            // Clamp: floating-point drift outside 0..1 makes the setter throw.
+            entry.audio.volume = Math.max(0, Math.min(1, next));
         }
     }
 
@@ -345,7 +337,7 @@ const VOICE = (() => {
                 enabled,
                 muted,
                 peerCount: peers.size,
-                connected: [...peers.values()].filter((e) => e.gain).length,
+                connected: [...peers.values()].filter((e) => e.audio).length,
             };
         },
         // Live meter reading: our own mic level, and one entry per peer. `state` is the
@@ -363,7 +355,7 @@ const VOICE = (() => {
                     state: entry.pc.connectionState,
                     // What the far end is actually being played at, after distance
                     // falloff — distinguishes "too far away" from "no audio arriving".
-                    gain: entry.gain ? entry.gain.gain.value : 0,
+                    gain: entry.audio ? entry.audio.volume : 0,
                 });
             }
             return out;

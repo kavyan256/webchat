@@ -488,6 +488,52 @@ microphone to your own speakers is immediate feedback howl.
 
 ---
 
+## Bug: audible on desktop, silent on mobile
+
+Second live failure, and the speaking indicator earned its keep immediately: the arcs
+appeared and the meters moved, but nothing could be heard. Those arcs are drawn from
+measured audio energy, so they proved audio was arriving and flowing through the Web Audio
+graph. That eliminated the network, the peer connection and the far end's microphone in one
+observation, and pointed at the last hop: graph → speakers.
+
+**The cause.** The original design played through the Web Audio graph
+(`source → gain → panner → destination`) and kept a **muted** `<audio>` element alongside,
+purely to make the browser keep pulling from the stream. That works on desktop. It does not
+work on mobile: iOS in particular will not route a `MediaStreamAudioSourceNode` built from a
+*remote* WebRTC stream to the speakers. The graph runs, analysers read real energy, and
+nothing is audible — precisely the reported symptom. The only element that could have made
+sound was the one deliberately muted.
+
+**The fix.** Invert the roles. The `<audio>` element is now the audible path, and the Web
+Audio graph is analysis only:
+
+- `audio.muted = true` is gone; distance falloff is applied to `audio.volume` instead of a
+  gain node.
+- The analyser is still fed from the stream, so the meters and speaking arcs are unchanged.
+- The analyser is pointedly **not** connected to `ctx.destination`. Connecting it would play
+  every peer a second time — at full volume with no falloff — on desktop browsers where the
+  graph does work.
+
+**What this costs.** Stereo panning by relative position is gone: `HTMLMediaElement` has a
+volume but no pan. It was cosmetic, and paying for it with silence on half the devices is a
+bad trade. `.volume` also has no scheduled-ramp API, so the smoothing `setTargetAtTime` gave
+for free is now a hand-rolled exponential step toward the target, clamped to `0..1` because
+floating-point drift outside that range makes the setter throw.
+
+**Verified on desktop** (the platform that was already working, since this change could
+easily have broken it): one audio element per peer, `muted=false`, `paused=false`, volume
+`1.000` when co-located, `0.348` at ~240px, and the element removed entirely when the peer
+walks out of earshot. One element per peer means no doubled audio.
+
+**A note on the debugging.** Several probes during this fix reported `audioEls=0` and
+`connected=0` and looked like a regression in the change itself. They were polling before
+`ontrack` had fired — the connection simply takes longer than the fixed delay I had guessed.
+Replacing the sleep with `waitForFunction(...)` on the element's existence made the results
+stable and correct. Worth recording because the false signal was convincing, and nearly sent
+the fix in the wrong direction.
+
+---
+
 ## Known limitations
 
 - **No TURN server**, so peers behind symmetric NAT on both ends won't connect. Their peer
