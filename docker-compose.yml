@@ -1,6 +1,8 @@
 services:
   server:
-    build: ./server
+    # Pulled from GitHub Container Registry instead of built locally — GitHub
+    # Actions builds and pushes this image on every push to server/ on main.
+    image: ghcr.io/kavyan256/steamchat-server:latest
     restart: unless-stopped
     environment:
       - PORT=8080
@@ -16,6 +18,20 @@ services:
     # Remove the `ports:` block above and uncomment:
     # networks:
     #   - tunnel
+
+  # Watches running containers and pulls+restarts them when a new image with the
+  # same tag is published to the registry. This is what makes deploys automatic:
+  # no SSH, no manual `docker compose up -d --build` after every code change.
+  watchtower:
+    image: containrrr/watchtower
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: --interval 300 --cleanup
+    # --interval 300: poll the registry every 5 minutes for a newer image.
+    # --cleanup: remove old image versions after a successful update, so disk
+    # usage doesn't grow unbounded.
+
 # networks:
 #   tunnel:
 #     external: true
