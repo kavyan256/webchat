@@ -264,7 +264,10 @@ function drawVoicePanel(levels) {
         const who = (remotePlayers.get(p.id) || {}).name || p.id.slice(0, 6);
         ctx.fillStyle = connected ? 'rgba(244,239,230,0.75)' : 'rgba(224,140,120,0.9)';
         // Show the state when it isn't connected — that word is the whole diagnosis.
-        ctx.fillText(connected ? who : `${who} · ${p.state}`, px + 10, py);
+        // When it isn't connected, the state plus the ICE candidate types gathered are
+        // the whole diagnosis: "host" alone means STUN never answered, while "srflx"
+        // present and still stuck means the NAT needs a TURN relay.
+        ctx.fillText(connected ? who : `${who} · ${p.state} · ${p.ice}`, px + 10, py);
         if (connected) drawMeter(px + 146, py - 4, 100, p.level, p.gain < 0.02);
         py += 20;
     }

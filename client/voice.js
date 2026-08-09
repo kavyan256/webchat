@@ -147,13 +147,20 @@ const VOICE = (() => {
     // trip: the peer with the smaller id is the impolite one and keeps its offer.
     function createPeer(id) {
         const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
-        const entry = { pc, polite: myId > id, makingOffer: false };
+        const entry = { pc, polite: myId > id, makingOffer: false, candidateTypes: new Set() };
         peers.set(id, entry);
 
         for (const track of localStream.getTracks()) pc.addTrack(track, localStream);
 
         pc.addEventListener('icecandidate', (e) => {
-            if (e.candidate) send({ type: 'voice', kind: 'ice', to: id, payload: e.candidate });
+            if (e.candidate) {
+                // Record which candidate types we managed to gather. "host" only means
+                // STUN never answered; "srflx" present but still not connecting is the
+                // symmetric-NAT case that needs a TURN relay. Knowing which one it is
+                // decides whether the fix is networking or a relay server.
+                if (e.candidate.type) entry.candidateTypes.add(e.candidate.type);
+                send({ type: 'voice', kind: 'ice', to: id, payload: e.candidate });
+            }
         });
 
         pc.addEventListener('track', (e) => {
@@ -356,6 +363,7 @@ const VOICE = (() => {
                     // What the far end is actually being played at, after distance
                     // falloff — distinguishes "too far away" from "no audio arriving".
                     gain: entry.audio ? entry.audio.volume : 0,
+                    ice: [...entry.candidateTypes].join('+') || 'none',
                 });
             }
             return out;
