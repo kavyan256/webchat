@@ -1,0 +1,22 @@
+services:
+  server:
+    build: ./server
+    restart: unless-stopped
+    environment:
+      - PORT=8080
+    # Published so your EXISTING cloudflared can reach it.
+    # If cloudflared runs as a host service (systemd), route the tunnel hostname
+    # to  http://localhost:8080  (or http://<host-ip>:8080).
+    ports:
+      - "8080:8080"
+
+    # --- Alternative if your cloudflared runs as a Docker container ---
+    # Instead of publishing a port, put this server on the same Docker network as
+    # cloudflared and route the tunnel to  http://server:8080  (service name).
+    # Remove the `ports:` block above and uncomment:
+    # networks:
+    #   - tunnel
+# networks:
+#   tunnel:
+#     external: true
+#     name: <your-cloudflared-network-name>

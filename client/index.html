@@ -3,10 +3,30 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Document</title>
+    <title>Steamchat</title>
+    <link rel="stylesheet" href="style.css">
 </head>
 <body>
-    <canvas id="mycanvas" width="1280" height="720"></canvas>
+    <div id="stage">
+        <canvas id="mycanvas" width="1280" height="720"></canvas>
+
+        <!-- Transcript doubles as the debugging surface: if a bubble never shows up,
+             this tells you whether the message arrived at all. -->
+        <div id="transcript" aria-live="polite"></div>
+
+        <div id="hud">
+            <form id="chatform" autocomplete="off">
+                <input id="chatinput" type="text" maxlength="240"
+                       placeholder="Press Enter to talk…" autocomplete="off">
+            </form>
+            <p id="hint">
+                <span id="whoami">connecting…</span>
+                · Arrow keys or A/D to walk · Enter to talk · Esc to stop typing
+            </p>
+        </div>
+    </div>
+
+    <script src="config.js"></script>
     <script src="main.js"></script>
 </body>
 </html>
