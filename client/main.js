@@ -3,11 +3,16 @@ const ctx = canvas.getContext('2d');
 ctx.imageSmoothingEnabled = false; // keep pixel art crisp when scaled
 
 //game variables
-let x=100;
+let x = 100;
+let y = 300; // one floor for now, but sent to the server so adding floors needs no protocol change
 const size = 96;
 const speed = 200;
 const wallThickness = 20;
-const y = 300; // fixed vertical position: side-scrolling movement only
+
+// How far your voice carries. The server enforces this when picking who receives a
+// message (see deliverSay in server/main.go); the ring we draw is only a hint, so
+// keep the two numbers in sync.
+const HEAR_RADIUS = 320;
 
 // Mana Seed Character Base (char_a_p1) sprite sheet: 512x512, 8x8 grid of 64x64 frames.
 // Rows 0-3: standing frames facing down/left/right/up (col 0 of each row).
@@ -23,8 +28,130 @@ let facing = 'right';
 let walkFrame = 0;
 let walkTimer = 0;
 
+// Other players, keyed by server-assigned id. Populated from server "state" messages.
+const remotePlayers = new Map();
+
+// Speech bubbles, keyed by player id: { text, until }. Our own messages land here too,
+// because the server echoes them back to us.
+const bubbles = new Map();
+const BUBBLE_MS = 6000;
+const BUBBLE_FADE_MS = 600;
+
+// ---- drawing ---------------------------------------------------------------
+
+// Draw one character from the sprite sheet at world position px.
+// moving -> use the walk row + walkFrame; otherwise the standing frame.
+function drawCharacter(px, dir, moving, frame) {
+    if (spriteSheet.complete && spriteSheet.naturalWidth > 0) {
+        const row = DIR_ROW[dir] ?? DIR_ROW.right;
+        const col = moving ? frame : 0;
+        const srcY = (moving ? row + 4 : row) * FRAME_SIZE;
+        const srcX = col * FRAME_SIZE;
+        ctx.drawImage(spriteSheet, srcX, srcY, FRAME_SIZE, FRAME_SIZE, px, y, size, size);
+    } else {
+        ctx.fillStyle = 'blue';
+        ctx.fillRect(px, y, size, size);
+    }
+}
+
+function drawNameLabel(px, py, name) {
+    if (!name) return;
+    ctx.save();
+    ctx.font = '13px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.fillStyle = 'rgba(20,18,16,0.7)';
+    const w = ctx.measureText(name).width + 10;
+    ctx.fillRect(px - w / 2, py - 14, w, 16);
+    ctx.fillStyle = 'rgba(244,239,230,0.85)';
+    ctx.fillText(name, px, py);
+    ctx.restore();
+}
+
+// Split text into lines that fit maxWidth. Assumes ctx.font is already set.
+function wrapText(text, maxWidth) {
+    const lines = [];
+    let line = '';
+    for (const word of text.split(' ')) {
+        const candidate = line ? line + ' ' + word : word;
+        if (ctx.measureText(candidate).width <= maxWidth || !line) {
+            line = candidate;
+        } else {
+            lines.push(line);
+            line = word;
+        }
+    }
+    if (line) lines.push(line);
+    return lines;
+}
+
+function roundRect(bx, by, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(bx + r, by);
+    ctx.arcTo(bx + w, by, bx + w, by + h, r);
+    ctx.arcTo(bx + w, by + h, bx, by + h, r);
+    ctx.arcTo(bx, by + h, bx, by, r);
+    ctx.arcTo(bx, by, bx + w, by, r);
+    ctx.closePath();
+}
+
+// Draw a bubble whose bottom tip sits at (px, py).
+function drawBubble(px, py, text, alpha) {
+    const maxWidth = 230;
+    const lineHeight = 19;
+    const padX = 10;
+    const padY = 7;
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.font = '15px system-ui, sans-serif';
+    ctx.textBaseline = 'top';
+
+    const lines = wrapText(text, maxWidth);
+    const textWidth = Math.max(...lines.map((l) => ctx.measureText(l).width));
+    const w = Math.min(maxWidth, textWidth) + padX * 2;
+    const h = lines.length * lineHeight + padY * 2;
+    const bx = Math.round(px - w / 2);
+    const by = Math.round(py - h - 6);
+
+    ctx.fillStyle = 'rgba(20,18,16,0.9)';
+    roundRect(bx, by, w, h, 8);
+    ctx.fill();
+
+    // tail
+    ctx.beginPath();
+    ctx.moveTo(px - 6, by + h);
+    ctx.lineTo(px, by + h + 7);
+    ctx.lineTo(px + 6, by + h);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = '#f4efe6';
+    ctx.textAlign = 'left';
+    lines.forEach((l, i) => ctx.fillText(l, bx + padX, by + padY + i * lineHeight));
+    ctx.restore();
+}
+
+// Returns 0 when the bubble has expired, ramping down over the last BUBBLE_FADE_MS.
+function bubbleAlpha(entry, now) {
+    const left = entry.until - now;
+    if (left <= 0) return 0;
+    return Math.min(1, left / BUBBLE_FADE_MS);
+}
+
+function drawBubbleFor(id, px, py, now) {
+    const entry = bubbles.get(id);
+    if (!entry) return;
+    const alpha = bubbleAlpha(entry, now);
+    if (alpha <= 0) {
+        bubbles.delete(id);
+        return;
+    }
+    drawBubble(px, py, entry.text, alpha);
+}
+
 //draw game
-function drawGame() {
+function drawGame(now) {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
     //walls
@@ -35,28 +162,140 @@ function drawGame() {
     ctx.fillStyle = 'lightgray';
     ctx.fillRect(wallThickness, wallThickness, canvas.width - 2 * wallThickness, canvas.height - 2 * wallThickness);
 
-    //player
-    if (spriteSheet.complete && spriteSheet.naturalWidth > 0) {
-        const isMoving = keys['arrowright'] || keys['d'] || keys['arrowleft'] || keys['a'];
-        const row = DIR_ROW[facing];
-        const col = isMoving ? walkFrame : 0; // frame 0 of the stand row when idle
-        const srcY = (isMoving ? row + 4 : row) * FRAME_SIZE;
-        const srcX = col * FRAME_SIZE;
-        ctx.drawImage(spriteSheet, srcX, srcY, FRAME_SIZE, FRAME_SIZE, x, y, size, size);
-    } else {
-        ctx.fillStyle = 'blue';
-        ctx.fillRect(x, y, size, size);
+    //earshot ring — shows who is close enough to hear you
+    ctx.save();
+    ctx.strokeStyle = 'rgba(90,80,70,0.35)';
+    ctx.setLineDash([6, 8]);
+    ctx.beginPath();
+    ctx.arc(x + size / 2, y + size / 2, HEAR_RADIUS, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+
+    //other players (drawn standing; we don't track their animation state)
+    for (const p of remotePlayers.values()) {
+        drawCharacter(p.x, p.facing, false, 0);
+        drawNameLabel(p.x + size / 2, p.y, p.name);
+        drawBubbleFor(p.id, p.x + size / 2, p.y - 18, now);
     }
+
+    //this player
+    const isMoving = !typing && (keys['arrowright'] || keys['d'] || keys['arrowleft'] || keys['a']);
+    drawCharacter(x, facing, isMoving, walkFrame);
+    drawNameLabel(x + size / 2, y, myName);
+    drawBubbleFor(myId, x + size / 2, y - 18, now);
 }
+
+// ---- networking: talk to the homeserver over the Cloudflare tunnel ----------
+let myId = null;
+let myName = null;
+let socket = null;
+
+const whoami = document.getElementById('whoami');
+const transcript = document.getElementById('transcript');
+
+function logLine(name, text) {
+    const el = document.createElement('p');
+    el.className = 'line';
+    const who = document.createElement('span');
+    who.className = 'who';
+    who.textContent = name + ':';
+    el.append(who, document.createTextNode(text));
+    transcript.append(el);
+    transcript.scrollTop = transcript.scrollHeight;
+    while (transcript.childElementCount > 50) transcript.firstElementChild.remove();
+}
+
+function connect() {
+    socket = new WebSocket(window.STEAMCHAT_WS_URL);
+
+    socket.addEventListener('open', () => {
+        whoami.textContent = myName ? `you are ${myName}` : 'connected';
+    });
+
+    socket.addEventListener('message', (event) => {
+        let msg;
+        try { msg = JSON.parse(event.data); } catch { return; }
+        if (msg.type === 'welcome') {
+            myId = msg.id;
+            myName = msg.name;
+            whoami.textContent = `you are ${myName}`;
+        } else if (msg.type === 'state') {
+            remotePlayers.clear();
+            for (const p of msg.players) {
+                if (p.id !== myId) remotePlayers.set(p.id, p);
+            }
+        } else if (msg.type === 'say') {
+            bubbles.set(msg.from, { text: msg.text, until: performance.now() + BUBBLE_MS });
+            logLine(msg.name, msg.text);
+        }
+    });
+
+    // Reconnect if the connection drops.
+    socket.addEventListener('close', () => {
+        remotePlayers.clear();
+        whoami.textContent = 'reconnecting…';
+        setTimeout(connect, 2000);
+    });
+}
+connect();
+
+// Send our position to the server, throttled to ~20 Hz.
+let lastSent = 0;
+function sendState(timestamp) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    if (timestamp - lastSent < 50) return;
+    lastSent = timestamp;
+    socket.send(JSON.stringify({ type: 'move', x, y, facing }));
+}
+
+// ---- chat input ------------------------------------------------------------
+
+const chatForm = document.getElementById('chatform');
+const chatInput = document.getElementById('chatinput');
+
+// While the input has focus every keystroke belongs to the message, not to movement —
+// without this, typing "dad" walks you across the room.
+let typing = false;
+
+chatInput.addEventListener('focus', () => {
+    typing = true;
+    // Drop any keys held at the moment of focus, or they'd stay stuck down: the
+    // matching keyup arrives while we're ignoring input.
+    for (const k of Object.keys(keys)) keys[k] = false;
+});
+chatInput.addEventListener('blur', () => { typing = false; });
+
+chatForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const text = chatInput.value.trim();
+    chatInput.value = '';
+    if (!text) {
+        chatInput.blur();
+        return;
+    }
+    if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: 'say', text }));
+    }
+});
 
 const keys = {}; //to store the state of keys
 
 //event listeners to capture key presses
 window.addEventListener('keydown', (e) => {
+    if (typing) {
+        if (e.key === 'Escape') chatInput.blur();
+        return; // Enter is handled by the form's submit event.
+    }
+    if (e.key === 'Enter' || e.key.toLowerCase() === 't') {
+        e.preventDefault(); // keep the 't' out of the freshly focused input
+        chatInput.focus();
+        return;
+    }
     keys[e.key.toLowerCase()] = true;
 });
 
 window.addEventListener('keyup', (e) => {
+    if (typing) return;
     keys[e.key.toLowerCase()] = false;
 });
 
@@ -68,7 +307,9 @@ function gameLoop(timestamp) {
 
     //update position based on keys pressed
     const deltaSeconds = deltaTime / 1000;
-    const moveX = (keys['arrowright'] || keys['d'] ? 1 : 0) - (keys['arrowleft'] || keys['a'] ? 1 : 0);
+    const moveX = typing
+        ? 0
+        : (keys['arrowright'] || keys['d'] ? 1 : 0) - (keys['arrowleft'] || keys['a'] ? 1 : 0);
     x += moveX * speed * deltaSeconds;
 
     //keep the player inside the room walls
@@ -89,7 +330,8 @@ function gameLoop(timestamp) {
         walkFrame = 0;
     }
 
-    drawGame();
+    sendState(timestamp);
+    drawGame(timestamp);
     requestAnimationFrame(gameLoop);
 }
 
