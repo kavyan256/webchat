@@ -64,6 +64,12 @@ const VOICE = (() => {
         audio.srcObject = stream;
         audio.muted = true;
         audio.autoplay = true;
+        audio.playsInline = true;
+        // It must actually be *in the document*. A detached element isn't treated as
+        // playing media, so the browser never pulls from the stream and the graph above
+        // receives silence — which is exactly the failure this element exists to prevent.
+        audio.style.display = 'none';
+        document.body.appendChild(audio);
         audio.play().catch(() => {}); // rejects if the tab isn't allowed to autoplay yet
 
         const src = ctx.createMediaStreamSource(stream);
@@ -149,7 +155,9 @@ const VOICE = (() => {
         if (!entry) return;
         try { entry.pc.close(); } catch {}
         if (entry.audio) {
+            entry.audio.pause();
             entry.audio.srcObject = null;
+            entry.audio.remove(); // it lives in the DOM now, so it has to be taken out
         }
         peers.delete(id);
     }

@@ -400,6 +400,55 @@ from this rule, so local testing works.
 
 ---
 
+## Bug: connected peers, no sound
+
+First live test: text worked, voice didn't. Worth recording because the fix was one line
+and finding it took a real browser.
+
+**Ruling things out.** Signalling was fine — a probe with a browser `Origin` header against
+the deployed server showed the two clients being introduced and an offer relayed
+cross-origin. So the server was exonerated and the fault was client-side.
+
+**Reproducing it.** Two headless Chrome instances with `--use-fake-device-for-media-stream`,
+driven by Playwright against the live site. That immediately showed the negotiation
+succeeding — both peers reached `connectionState: connected`, `ontrack` fired on both sides,
+and the tooltip read "1/1 peers connected". So WebRTC was working and the problem was
+downstream of it, in the audio graph.
+
+**The measurement that found it.** Probing the graph from inside the page:
+
+```
+gainValue: 1          ctxState: "running"     energyPeak: 0.177
+track.muted: true     audioElsInDom: 0
+```
+
+Audio was arriving with real energy, and gain was at full — but `audioElsInDom: 0`.
+
+**The cause.** `buildAudioGraph` created the `<audio>` element with `new Audio()` and never
+attached it to the document. A detached element isn't treated by the browser as playing
+media, so it doesn't keep the stream being pulled — which is the exact job that element
+exists to do. The comment above it described the right reason and the code didn't implement
+it. `track.muted: true` was the browser saying so.
+
+**The fix** — append it (hidden), and remove it in `closePeer` so peers don't leak nodes:
+
+```js
+audio.style.display = 'none';
+document.body.appendChild(audio);
+```
+
+**Verified after the fix**, same two-browser harness: `connected: 1`, `audioEls: 1`, receiver
+track `muted: false`, and `getStats()` reporting ~596 packets / 35 KB of inbound RTP audio on
+both sides. Real audio, measured, not inferred.
+
+**What this says about the earlier testing.** The headless harness stubbed `Audio` as a bare
+object, so a detached element looked identical to an attached one — the mock couldn't
+express the difference that mattered. Stubs verify *your* logic; only a real browser verifies
+your assumptions about the platform. The volume curve and peer reconciliation tests were
+still worth having, they just couldn't have caught this.
+
+---
+
 ## Known limitations
 
 - **No TURN server**, so peers behind symmetric NAT on both ends won't connect. Their peer
