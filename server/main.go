@@ -42,6 +42,12 @@ const (
 	// How far your voice carries. Beyond this you are not a recipient at all —
 	// see deliverSay for why this is enforced here and not in the browser.
 	hearRadius = 320
+
+	// Voice uses the same earshot as text, plus hysteresis: peers connect at
+	// hearRadius and are only torn down past voiceDropRadius. Without the gap,
+	// standing exactly on the boundary would renegotiate a peer connection every
+	// few frames, and each renegotiation is an audible gap.
+	voiceDropRadius = hearRadius + 60
 )
 
 const (
@@ -49,10 +55,19 @@ const (
 	// Token bucket: sustained rate per second, and how much can burst at once.
 	sayRate  = 2
 	sayBurst = 5
+
+	// Voice signalling is machine-paced, not human-paced: renegotiating with a few
+	// neighbours at once legitimately emits dozens of ICE candidates in a couple of
+	// seconds, so the bucket is far larger than say's.
+	voiceRate  = 25
+	voiceBurst = 60
 )
 
 const (
-	maxMessageSize = 1024
+	// An SDP offer with a handful of codecs runs to several KB, so this ceiling is
+	// set by voice signalling, not by chat — `say` is separately capped at
+	// maxSayRunes and a 1 KB limit used to be plenty for it.
+	maxMessageSize = 16 * 1024
 	writeWait      = 10 * time.Second
 	pongWait       = 60 * time.Second
 	pingPeriod     = (pongWait * 9) / 10
@@ -117,6 +132,12 @@ type Client struct {
 	// Token bucket for `say`, touched only by this client's readPump goroutine.
 	sayTokens float64
 	sayRefill time.Time
+
+	// Separate bucket for voice signalling, same goroutine. It needs its own budget
+	// because the shapes differ: `say` is a slow human action, while a single honest
+	// WebRTC handshake emits a burst of a dozen-odd ICE candidates in a second.
+	voiceTokens float64
+	voiceRefill time.Time
 }
 
 type moveMsg struct {
@@ -131,6 +152,16 @@ type sayMsg struct {
 	text   string
 }
 
+// voiceMsg is one WebRTC signalling message on its way from one browser to another.
+// The server never interprets the payload — it only decides whether these two players
+// are allowed to talk at all (see relayVoice).
+type voiceMsg struct {
+	client  *Client
+	kind    string          // "offer" | "answer" | "ice"
+	to      string          // target player id
+	payload json.RawMessage // SDP or ICE candidate, opaque to us
+}
+
 // Hub owns all shared state; a single goroutine (run) mutates it, so no locks needed.
 type Hub struct {
 	clients    map[*Client]bool
@@ -139,6 +170,7 @@ type Hub struct {
 	unregister chan *Client
 	moves      chan moveMsg
 	says       chan sayMsg
+	voice      chan voiceMsg
 }
 
 func newHub() *Hub {
@@ -149,6 +181,7 @@ func newHub() *Hub {
 		unregister: make(chan *Client),
 		moves:      make(chan moveMsg, 256),
 		says:       make(chan sayMsg, 256),
+		voice:      make(chan voiceMsg, 256),
 	}
 }
 
@@ -184,6 +217,9 @@ func (h *Hub) run() {
 
 		case m := <-h.says:
 			h.deliverSay(m)
+
+		case m := <-h.voice:
+			h.relayVoice(m)
 
 		case <-ticker.C:
 			h.broadcastState()
@@ -258,6 +294,72 @@ func (h *Hub) deliverSay(m sayMsg) {
 	}
 }
 
+// relayVoice forwards one WebRTC signalling message to a single named target, but only
+// if the two players are close enough to hear each other.
+//
+// This is the same security boundary as deliverSay, at a different door. Audio in a mesh
+// never touches this server, so there is no broadcast to leak — but if any client could
+// offer a peer connection to any other client, someone standing across the map could
+// negotiate a direct audio link with a player out of earshot and listen in. The proximity
+// rule therefore has to gate the *introduction*, since that is the only part we control.
+//
+// The check uses voiceDropRadius, not hearRadius: an established call is allowed to
+// continue slightly past the range where it could be started (see the constant), and
+// mid-call ICE candidates must not be dropped just because the pair drifted a few pixels
+// apart while the handshake was in flight.
+func (h *Hub) relayVoice(m voiceMsg) {
+	from, ok := h.players[m.client.id]
+	if !ok {
+		return
+	}
+	to, ok := h.players[m.to]
+	if !ok {
+		return // Target left; their peer connection will time out on the other side.
+	}
+	if m.to == m.client.id {
+		return // No self-calls: a loopback peer connection is just feedback.
+	}
+	if math.Hypot(to.X-from.X, to.Y-from.Y) > voiceDropRadius {
+		return
+	}
+
+	data, err := json.Marshal(map[string]any{
+		"type":    "voice",
+		"kind":    m.kind,
+		"from":    from.ID,
+		"name":    from.Name,
+		"payload": m.payload,
+	})
+	if err != nil {
+		return
+	}
+	for c := range h.clients {
+		if c.id == m.to {
+			h.sendTo(c, data)
+			return
+		}
+	}
+}
+
+// voiceNeighbors lists the ids a player should currently hold a voice connection to.
+// The client cannot work this out for itself and must not try: who you may call is the
+// same authority question as who may hear you, so the answer comes from the hub.
+//
+// Sent with each state broadcast rather than as its own event, so a client always sees
+// positions and the peer list from the same instant.
+func (h *Hub) voiceNeighbors(self *Player) []string {
+	near := make([]string, 0, 4)
+	for _, p := range h.players {
+		if p.ID == self.ID {
+			continue
+		}
+		if math.Hypot(p.X-self.X, p.Y-self.Y) <= hearRadius {
+			near = append(near, p.ID)
+		}
+	}
+	return near
+}
+
 func (h *Hub) broadcastState() {
 	if len(h.clients) == 0 {
 		return
@@ -266,11 +368,24 @@ func (h *Hub) broadcastState() {
 	for _, p := range h.players {
 		players = append(players, p)
 	}
-	data, err := json.Marshal(map[string]any{"type": "state", "players": players})
-	if err != nil {
-		return
-	}
+
+	// One marshal per client rather than one for the room: the "voice" list is the set
+	// of peers *this* player should be connected to, so it differs for everyone. At the
+	// handful of players this room holds, 20 small marshals per tick is cheaper than the
+	// alternative of a separate voice message with its own timing.
 	for c := range h.clients {
+		self, ok := h.players[c.id]
+		if !ok {
+			continue
+		}
+		data, err := json.Marshal(map[string]any{
+			"type":    "state",
+			"players": players,
+			"voice":   h.voiceNeighbors(self),
+		})
+		if err != nil {
+			continue
+		}
 		h.sendTo(c, data)
 	}
 }
@@ -322,13 +437,19 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		return // Upgrade already wrote an error response.
 	}
 
+	// The send buffer is deep enough that a burst of relayed ICE candidates arriving on
+	// top of the 20 Hz state stream can't trip the slow-client drop in sendTo. Being
+	// dropped mid-handshake would look like a broken microphone, not a slow network.
 	c := &Client{
 		id:        newID(),
 		name:      newName(),
 		conn:      conn,
-		send:      make(chan []byte, 32),
+		send:      make(chan []byte, 128),
 		sayTokens: sayBurst,
 		sayRefill: time.Now(),
+
+		voiceTokens: voiceBurst,
+		voiceRefill: time.Now(),
 	}
 
 	// Tell the client its own id and name before anything else.
@@ -350,6 +471,12 @@ type clientMsg struct {
 	Y      float64 `json:"y"`
 	Facing string  `json:"facing"`
 	Text   string  `json:"text"`
+
+	// Voice signalling. Payload stays raw — the server relays SDP and ICE without
+	// ever parsing them.
+	Kind    string          `json:"kind"`
+	To      string          `json:"to"`
+	Payload json.RawMessage `json:"payload"`
 }
 
 func (c *Client) readPump(h *Hub) {
@@ -388,6 +515,21 @@ func (c *Client) readPump(h *Hub) {
 			if text := sanitizeText(msg.Text); text != "" {
 				h.says <- sayMsg{client: c, text: text}
 			}
+		case "voice":
+			// Same reasoning as `say`: rate limited on this goroutine so a flood never
+			// reaches the shared channel.
+			if !c.allowVoice() {
+				continue
+			}
+			switch msg.Kind {
+			case "offer", "answer", "ice":
+			default:
+				continue // Unknown kind; don't relay arbitrary types between clients.
+			}
+			if msg.To == "" || len(msg.Payload) == 0 {
+				continue
+			}
+			h.voice <- voiceMsg{client: c, kind: msg.Kind, to: msg.To, payload: msg.Payload}
 		}
 	}
 }
@@ -401,6 +543,19 @@ func (c *Client) allowSay() bool {
 		return false
 	}
 	c.sayTokens--
+	return true
+}
+
+// allowVoice is the signalling equivalent of allowSay, with a bucket sized for
+// machine-generated bursts rather than typing.
+func (c *Client) allowVoice() bool {
+	now := time.Now()
+	c.voiceTokens = math.Min(voiceBurst, c.voiceTokens+now.Sub(c.voiceRefill).Seconds()*voiceRate)
+	c.voiceRefill = now
+	if c.voiceTokens < 1 {
+		return false
+	}
+	c.voiceTokens--
 	return true
 }
 
