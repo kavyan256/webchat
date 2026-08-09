@@ -54,6 +54,31 @@ function drawCharacter(px, dir, moving, frame) {
     }
 }
 
+// Speaking indicator: expanding arcs above the head, brighter and wider the louder the
+// person is. Drawn from the measured audio level rather than from "is connected", so it
+// only appears when sound is genuinely flowing — which is what makes it a diagnostic and
+// not just decoration.
+const SPEAKING_THRESHOLD = 0.02; // below this is room noise, not speech
+
+function drawSpeaking(px, py, level) {
+    if (level < SPEAKING_THRESHOLD) return;
+    // Compress the range: speech peaks are spiky, and a linear scale makes the ring
+    // flicker. sqrt makes quiet speech clearly visible without loud speech pinning it.
+    const strength = Math.min(1, Math.sqrt(level / 0.35));
+
+    ctx.save();
+    ctx.strokeStyle = `rgba(232, 176, 96, ${0.35 + 0.55 * strength})`;
+    ctx.lineWidth = 2;
+    for (let i = 0; i < 3; i++) {
+        const r = 9 + i * 5 + strength * 7;
+        // Arcs open to the right, like radiating sound.
+        ctx.beginPath();
+        ctx.arc(px, py, r, -0.9, 0.9);
+        ctx.stroke();
+    }
+    ctx.restore();
+}
+
 function drawNameLabel(px, py, name) {
     if (!name) return;
     ctx.save();
@@ -171,9 +196,15 @@ function drawGame(now) {
     ctx.stroke();
     ctx.restore();
 
+    // Audio levels for the speaking indicators, sampled once per frame so every
+    // character is drawn from the same instant.
+    const levels = VOICE.levels();
+    const peerLevels = new Map(levels.peers.map((p) => [p.id, p.level]));
+
     //other players (drawn standing; we don't track their animation state)
     for (const p of remotePlayers.values()) {
         drawCharacter(p.x, p.facing, false, 0);
+        drawSpeaking(p.x + size / 2, p.y + 4, peerLevels.get(p.id) || 0);
         drawNameLabel(p.x + size / 2, p.y, p.name);
         drawBubbleFor(p.id, p.x + size / 2, p.y - 18, now);
     }
@@ -181,8 +212,79 @@ function drawGame(now) {
     //this player
     const isMoving = !typing && (keys['arrowright'] || keys['d'] || keys['arrowleft'] || keys['a']);
     drawCharacter(x, facing, isMoving, walkFrame);
+    drawSpeaking(x + size / 2, y + 4, levels.local);
     drawNameLabel(x + size / 2, y, myName);
     drawBubbleFor(myId, x + size / 2, y - 18, now);
+
+    drawVoicePanel(levels);
+}
+
+// Diagnostic panel: mic meter plus one row per peer. This exists to answer "why is voice
+// silent" without a debugger — each row shows the peer connection state and the measured
+// level, so a peer stuck at "connecting" (STUN couldn't traverse the NAT) looks different
+// from one that is connected but sending no audio, which looks different again from audio
+// arriving at gain 0 because you are out of earshot.
+function drawVoicePanel(levels) {
+    if (!VOICE.status().enabled) return;
+
+    const px = 16;
+    let py = 16;
+    const w = 260; // wide enough for a two-word display name plus its meter
+    const rows = 1 + levels.peers.length;
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(20,18,16,0.82)';
+    roundRect(px, py, w, 26 + rows * 20, 8);
+    ctx.fill();
+
+    ctx.font = '12px system-ui, sans-serif';
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+
+    py += 16;
+    ctx.fillStyle = 'rgba(232,176,96,0.9)';
+    ctx.fillText('voice', px + 10, py);
+    py += 18;
+
+    // Our own mic.
+    const muted = VOICE.status().muted;
+    ctx.fillStyle = 'rgba(244,239,230,0.75)';
+    ctx.fillText(muted ? 'you (muted)' : 'you', px + 10, py);
+    drawMeter(px + 146, py - 4, 100, levels.local, muted);
+    py += 20;
+
+    if (levels.peers.length === 0) {
+        ctx.fillStyle = 'rgba(244,239,230,0.45)';
+        ctx.fillText('nobody in earshot', px + 10, py);
+    }
+
+    for (const p of levels.peers) {
+        const connected = p.state === 'connected';
+        // Prefer the player's name; ids mean nothing to a person reading this panel.
+        const who = (remotePlayers.get(p.id) || {}).name || p.id.slice(0, 6);
+        ctx.fillStyle = connected ? 'rgba(244,239,230,0.75)' : 'rgba(224,140,120,0.9)';
+        // Show the state when it isn't connected — that word is the whole diagnosis.
+        ctx.fillText(connected ? who : `${who} · ${p.state}`, px + 10, py);
+        if (connected) drawMeter(px + 146, py - 4, 100, p.level, p.gain < 0.02);
+        py += 20;
+    }
+    ctx.restore();
+}
+
+// A small level bar. `dim` marks audio that is present but inaudible — muted, or faded
+// to nothing by distance — so "arriving but silent" is visibly distinct from "absent".
+function drawMeter(mx, my, mw, level, dim) {
+    const h = 8;
+    ctx.fillStyle = 'rgba(244,239,230,0.14)';
+    roundRect(mx, my, mw, h, 4);
+    ctx.fill();
+
+    const filled = Math.min(1, Math.sqrt(level / 0.35)) * mw;
+    if (filled > 1) {
+        ctx.fillStyle = dim ? 'rgba(244,239,230,0.3)' : 'rgba(232,176,96,0.9)';
+        roundRect(mx, my, filled, h, 4);
+        ctx.fill();
+    }
 }
 
 // ---- networking: talk to the homeserver over the Cloudflare tunnel ----------

@@ -449,6 +449,45 @@ still worth having, they just couldn't have caught this.
 
 ---
 
+## The speaking indicator
+
+Added after voice still failed in real use while passing every automated check. Its purpose
+is diagnostic before it is decorative: **it shows where in the chain audio stops**, so
+"voice doesn't work" becomes a specific, answerable question.
+
+Two things are metered separately, and the separation is the whole design:
+
+- **Your own microphone**, tapped straight off `getUserMedia`. If this bar moves when you
+  speak, capture and permissions are fine and the fault is downstream. If it doesn't, the
+  problem is your mic or the browser's device selection, and nothing about the network is
+  worth investigating yet.
+- **Each peer's incoming audio**, tapped **before** the distance gain node. This reports
+  what they are actually sending, not how loud they end up after falloff — so "they're
+  talking but you're too far away" stays distinguishable from "nothing is arriving".
+
+`levels()` also returns each peer's `connectionState` and the current gain, which is what
+lets the panel separate the three failure modes that otherwise all present as silence:
+
+| What you see | What it means |
+| --- | --- |
+| Peer row shows `connecting` / `failed` in red | ICE never completed — the STUN-only setup couldn't traverse the NAT. This is the known no-TURN limitation. |
+| Row is connected, meter flat while they talk | Connected but no audio arriving — their capture or encoding side. |
+| Meter moves but is drawn dim | Audio *is* arriving, gain is near zero: you're out of earshot. Walk closer. |
+| Meter moves, bright, still no sound | Audio reaching the graph but not the speakers — output device or OS volume. |
+
+On the characters themselves, arcs radiate above the head, scaled by measured level. They're
+driven by the analyser rather than by "is connected", so the indicator can never claim
+someone is speaking when no sound is flowing — that would defeat the point of having it.
+
+Levels are read once per frame in `drawGame` and shared between the panel and the arcs, so
+each frame draws one consistent instant. `sqrt` compresses the scale in both places: speech
+peaks are spiky, and a linear bar flickers rather than reads.
+
+The local meter is deliberately **not** connected to `ctx.destination`. Routing your own
+microphone to your own speakers is immediate feedback howl.
+
+---
+
 ## Known limitations
 
 - **No TURN server**, so peers behind symmetric NAT on both ends won't connect. Their peer

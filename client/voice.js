@@ -27,6 +27,8 @@ const VOICE = (() => {
     let enabled = false;    // has the user turned voice on
     let muted = false;
     let audioCtx = null;
+    let localAnalyser = null; // meter on our own mic
+    let localBuf = null;
     let send = null;        // set by init(); sends a message over the game socket
     let onStatus = () => {};
     let myId = null;
@@ -78,15 +80,53 @@ const VOICE = (() => {
 
         const panner = ctx.createStereoPanner();
 
+        // Tapped off *before* the gain node, so the meter reports what the peer is
+        // actually sending rather than how loud they are after distance falloff. That
+        // separation is the point: "they're talking but you're too far away" and
+        // "no audio is arriving at all" are different problems.
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 512;
+        src.connect(analyser);
+
         src.connect(gain).connect(panner).connect(ctx.destination);
 
         entry.audio = audio;
         entry.stream = stream;
         entry.gain = gain;
         entry.panner = panner;
+        entry.analyser = analyser;
+        entry.levelBuf = new Float32Array(analyser.fftSize);
+    }
+
+    // Peak amplitude (0..1) currently passing through an analyser. Peak rather than RMS
+    // because speech is spiky and we want the meter to react on syllables, not average
+    // them away into a flat line.
+    function levelOf(analyser, buf) {
+        if (!analyser) return 0;
+        analyser.getFloatTimeDomainData(buf);
+        let peak = 0;
+        for (let i = 0; i < buf.length; i++) {
+            const v = Math.abs(buf[i]);
+            if (v > peak) peak = v;
+        }
+        return peak;
     }
 
     // ---- peer connections --------------------------------------------------
+
+    // Meter our own microphone. This is the first link in the chain, so being able to
+    // confirm it independently turns "voice is broken" into "my mic is fine, the problem
+    // is downstream" without needing a second person.
+    function buildLocalMeter() {
+        const ctx = ensureAudioCtx();
+        const src = ctx.createMediaStreamSource(localStream);
+        localAnalyser = ctx.createAnalyser();
+        localAnalyser.fftSize = 512;
+        localBuf = new Float32Array(localAnalyser.fftSize);
+        // Deliberately NOT connected to ctx.destination — routing your own mic to your
+        // speakers is instant feedback howl.
+        src.connect(localAnalyser);
+    }
 
     async function ensureMic() {
         if (localStream) return localStream;
@@ -259,6 +299,7 @@ const VOICE = (() => {
         if (enabled) return;
         await ensureMic(); // throws if permission is denied; caller reports it
         ensureAudioCtx();
+        buildLocalMeter();
         enabled = true;
         onStatus();
     }
@@ -273,6 +314,7 @@ const VOICE = (() => {
             for (const t of localStream.getTracks()) t.stop();
             localStream = null;
         }
+        localAnalyser = null; // or the meter keeps showing the last level forever
         onStatus();
     }
 
@@ -305,6 +347,26 @@ const VOICE = (() => {
                 peerCount: peers.size,
                 connected: [...peers.values()].filter((e) => e.gain).length,
             };
+        },
+        // Live meter reading: our own mic level, and one entry per peer. `state` is the
+        // peer connection state, so a peer that never gets past "connecting" (the
+        // signature of a NAT the STUN-only setup can't traverse) is visibly different
+        // from one that is connected but silent.
+        levels() {
+            const out = { local: 0, peers: [] };
+            if (!enabled) return out;
+            out.local = muted ? 0 : levelOf(localAnalyser, localBuf);
+            for (const [id, entry] of peers) {
+                out.peers.push({
+                    id,
+                    level: levelOf(entry.analyser, entry.levelBuf),
+                    state: entry.pc.connectionState,
+                    // What the far end is actually being played at, after distance
+                    // falloff — distinguishes "too far away" from "no audio arriving".
+                    gain: entry.gain ? entry.gain.gain.value : 0,
+                });
+            }
+            return out;
         },
         // Called when the game socket drops: those peer connections are stale, and the
         // reconnect will hand us a new id and a fresh neighbour list.
