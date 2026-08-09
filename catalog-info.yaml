@@ -1,0 +1,17 @@
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: webchat
+  title: Steamchat
+  description: A 2D proximity chat world — visitors spawn as a character inside a moving vehicle, walk around, and talk to whoever is standing near them. Static client on Cloudflare Workers, Go WebSocket server on the homelab behind a Cloudflare Tunnel.
+  annotations:
+    backstage.io/techdocs-ref: dir:.
+  tags:
+    - go
+    - websocket
+    - realtime
+    - cloudflare
+spec:
+  type: service
+  lifecycle: experimental
+  owner: user:kavyan256

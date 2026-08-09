@@ -1,0 +1,17 @@
+site_name: steamchat
+site_description: A 2D proximity chat world — walk around a moving vehicle and talk to whoever is near you.
+docs_dir: docs
+
+nav:
+  - Overview: index.md
+  - Proximity chat: proximity-chat.md
+
+plugins:
+  - techdocs-core
+
+# NOTE ON DIAGRAMS
+# The pages use mermaid fenced code blocks. GitHub renders those natively, but
+# techdocs-core does not — it brings pymdownx superfences without a mermaid
+# renderer, so under Backstage the diagrams currently show as code blocks.
+# To render them there, add `mkdocs-mermaid2-plugin` to the TechDocs builder image
+# and list `mermaid2` in the plugins above, or enable the Backstage mermaid addon.
