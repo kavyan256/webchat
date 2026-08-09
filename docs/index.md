@@ -8,6 +8,8 @@ The long-term goal is proximity **voice**. Text chat shipped first because it ca
 alone in two browser tabs, it proves out the shared proximity layer that voice will reuse,
 and it stays as the fallback for anyone who denies microphone access.
 
+**Live:** <https://steamchat.iit2024245.workers.dev>
+
 ## Tech stack
 
 - **Client:** vanilla JS + `<canvas>`, no build step, deployed as static assets to

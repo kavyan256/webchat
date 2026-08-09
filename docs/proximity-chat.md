@@ -326,12 +326,28 @@ here versus 127 locally) because the distance budget accrues with *elapsed time*
 round trip through Cloudflare is slower than loopback. The bound holds either way, which is
 the point of expressing the limit as a function of time rather than of message count.
 
+The two halves currently live at:
+
+| Half | URL |
+|---|---|
+| Client (Workers static assets) | <https://steamchat.iit2024245.workers.dev> |
+| Server (tunnel → homelab) | <https://chat.kavyan.dev> |
+
 ### Next hardening step
 
-`ALLOWED_ORIGINS` is currently unset, which means `checkOrigin` accepts WebSocket
-connections from any origin. Once the Workers URL is stable, set it in
-`docker-compose.yml` to that origin. It's deliberately not set blind: a wrong value
-rejects every connection with no obvious symptom.
+`ALLOWED_ORIGINS` is unset, so `checkOrigin` accepts WebSocket connections from any
+origin. To lock it to the deployed client, add to the `environment:` block in
+`docker-compose.yml`:
+
+```yaml
+- ALLOWED_ORIGINS=https://steamchat.iit2024245.workers.dev
+```
+
+Two things to know before doing it. A wrong value rejects every connection with no
+obvious symptom, so verify a handshake immediately after. And it will also reject local
+development pages, whose origin is `http://localhost:8000` or a tailnet address — so
+either include those in the comma-separated list or leave the variable unset while
+iterating.
 
 ---
 
